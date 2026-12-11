@@ -1,0 +1,73 @@
+name: publish
+run-name: publish ${{ github.event.client_payload.tag }}
+
+# Publishes a release handed over by the publish scripts of the private source repo (ADR 0059):
+# they upload the signed files (APK, firmware images, update.json / firmware.json) to a private
+# staging bucket and send a repository_dispatch whose payload lists each file with its SHA-256
+# and a short-lived download URL. This job downloads, checks the hashes and creates the release
+# with tag on main. Nothing passes through this repo's git history. Public repo: no Actions
+# minutes are billed. Tag probe-<n> tests the path with a draft release deleted at once.
+on:
+  repository_dispatch:
+    types: [publish]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+        run: |
+          set -euo pipefail
+          m=/tmp/release.json
+          printf '%s' "$PAYLOAD" > "$m"
+          tag="$(jq -r .tag "$m")"
+          [[ "$tag" =~ ^(v0\.1\.|fw-|probe-)[0-9]+$ ]] || { echo "bad tag: $tag"; exit 1; }
+          mkdir -p /tmp/out
+          fetch() {  # fetch <name> <sha256> <url>
+            [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad file name: $1"; exit 1; }
+            curl -fsSL --retry 3 -o "/tmp/out/$1" "$3"
+            echo "$2  /tmp/out/$1" | sha256sum -c -
+          }
+          files=()
+          while IFS=$'\t' read -r name sha url; do
+            fetch "$name" "$sha" "$url"
+            files+=("/tmp/out/$name")
+          done < <(jq -r '.assets[] | [.name, .sha256, .url] | @tsv' "$m")
+          [ "${#files[@]}" -gt 0 ] || { echo "no files"; exit 1; }
+          jq -r .notes "$m" > /tmp/notes.md
+          if [[ "$tag" == probe-* ]]; then
+            gh release create "$tag" --draft --target main --title probe --notes probe "${files[@]}"
+            gh release delete "$tag" --yes --cleanup-tag
+            echo "probe ok"
+            exit 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag exists: uploading its files again"
+            gh release upload "$tag" --clobber "${files[@]}"
+          else
+            gh release create "$tag" --target main --latest="$(jq -r .latest "$m")" \
+              --title "$(jq -r .title "$m")" --notes-file /tmp/notes.md "${files[@]}"
+          fi
+          if [ "$(jq -r '.pointer // empty | .tag' "$m")" != "" ]; then
+            ptag="$(jq -r .pointer.tag "$m")"
+            [ "$ptag" = firmware-latest ] || { echo "bad pointer: $ptag"; exit 1; }
+            IFS=$'\t' read -r name sha url < <(jq -r '.pointer | [.name, .sha256, .url] | @tsv' "$m")
+            fetch "$name" "$sha" "$url"
+            gh release view "$ptag" >/dev/null 2>&1 ||
+              gh release create "$ptag" --target main --latest=false --title "Firmware: latest version" \
+                --notes "Pointer the app reads for firmware updates (firmware.json)."
+            gh release upload "$ptag" --clobber "/tmp/out/$name"
+          fi
+          echo "published $tag"
