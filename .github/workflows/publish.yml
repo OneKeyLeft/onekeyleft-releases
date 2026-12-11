@@ -6,7 +6,9 @@ run-name: publish ${{ github.event.client_payload.tag }}
 # staging bucket and send a repository_dispatch whose payload lists each file with its SHA-256
 # and a short-lived download URL. This job downloads, checks the hashes and creates the release
 # with tag on main. Nothing passes through this repo's git history. Public repo: no Actions
-# minutes are billed. Tag probe-<n> tests the path with a draft release deleted at once.
+# minutes are billed. Tag probe-<n> tests the path with a draft release deleted at once. Tag
+# ext-<n> (browser extension, ADR 0061) carries only extension.json: version, notes and the
+# SHA-256 of the zip uploaded to the Chrome Web Store; the extension code is never published here.
 on:
   repository_dispatch:
     types: [publish]
@@ -33,7 +35,7 @@ jobs:
           # Read from the event file, not an env variable: the step log prints env values.
           jq .client_payload "$GITHUB_EVENT_PATH" > "$m"
           tag="$(jq -r .tag "$m")"
-          [[ "$tag" =~ ^(v0\.1\.|fw-|probe-)[0-9]+$ ]] || { echo "bad tag: $tag"; exit 1; }
+          [[ "$tag" =~ ^(v0\.1\.|fw-|ext-|probe-)[0-9]+$ ]] || { echo "bad tag: $tag"; exit 1; }
           mkdir -p /tmp/out
           fetch() {  # fetch <name> <sha256> <url>
             [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad file name: $1"; exit 1; }
