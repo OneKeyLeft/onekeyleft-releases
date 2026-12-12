@@ -57,8 +57,21 @@ jobs:
             exit 0
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "$tag exists: uploading its files again"
-            gh release upload "$tag" --clobber "${files[@]}"
+            # A published file is never replaced (security audit R-04): a retry may only add the
+            # files a failed run left out, and a file already there must be byte-identical.
+            echo "$tag exists: adding missing files, checking the others"
+            for f in "${files[@]}"; do
+              name="$(basename "$f")"
+              have="$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$name\") | .name")"
+              if [ -z "$have" ]; then
+                gh release upload "$tag" "$f"
+              else
+                rm -f "/tmp/have-$name"
+                gh release download "$tag" --pattern "$name" --output "/tmp/have-$name"
+                cmp -s "$f" "/tmp/have-$name" || { echo "::error::$tag/$name already published with other content"; exit 1; }
+                echo "  $name: already published, identical"
+              fi
+            done
           else
             gh release create "$tag" --target main --latest="$(jq -r .latest "$m")" \
               --title "$(jq -r .title "$m")" --notes-file /tmp/notes.md "${files[@]}"
@@ -71,6 +84,8 @@ jobs:
             gh release view "$ptag" >/dev/null 2>&1 ||
               gh release create "$ptag" --target main --latest=false --title "Firmware: latest version" \
                 --notes "Pointer the app reads for firmware updates (firmware.json)."
+            # The pointer is the only file meant to change: it names the latest fw-<build>, whose own
+            # firmware.json.sig the app checks, so an older or forged copy here is refused.
             gh release upload "$ptag" --clobber "/tmp/out/$name"
           fi
           echo "published $tag"
